@@ -2,7 +2,7 @@
 
 Bar widget, pop-up panel and background service that track and apply system updates on
 **openSUSE Tumbleweed / Leap**, plus Flatpak applications.
-
+![screenshot](./assets/screenshot.png)
 ## Requirements
 
 - openSUSE Tumbleweed or Leap with `zypper` (always present)
