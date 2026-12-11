@@ -776,29 +776,59 @@ end
 -- Tumbleweed ships no patches, so zypper's reboot flag rarely fires. `needs-rebooting`
 -- covers kernels/core libs listed in /etc/zypp/needreboot*, and comparing the running
 -- kernel with the newest installed one catches the common "dup installed a kernel" case.
+-- Seconds since boot -> wall clock of the last boot. Comparing a kernel package's
+-- INSTALLTIME against this answers "was the running kernel installed after we started?"
+-- without any of the version-string guesswork (`uname -r` is 6.18.1-1-default while rpm
+-- says 6.18.1-1.1, and the two only line up by luck).
+local function bootTimestamp()
+  local text = noctalia.readFile("/proc/uptime")
+  if type(text) ~= "string" then
+    return nil
+  end
+  local seconds = tonumber(text:match("^([%d%.]+)"))
+  if not seconds then
+    return nil
+  end
+  return os.time() - math.floor(seconds)
+end
+
 local function checkReboot(onDone)
-  local flagged = noctalia.fileExists("/run/reboot-needed") or noctalia.fileExists("/var/run/reboot-needed")
-  local needed = flagged
+  local source = nil
+  if noctalia.fileExists("/run/reboot-needed") or noctalia.fileExists("/var/run/reboot-needed") then
+    source = "reboot-needed file"
+  end
 
   noctalia.runAsync({ "zypper", "--quiet", "needs-rebooting" }, function(result)
-    if result and tonumber(result.exitCode) == 102 then
-      needed = true
+    if not source and result and tonumber(result.exitCode) == 102 then
+      source = "zypper needs-rebooting"
     end
 
-    noctalia.runAsync({ "rpm", "-q", "--last", "--queryformat", "%{VERSION}-%{RELEASE}\n", "kernel-default" }, function(kres)
-      if kres and tonumber(kres.exitCode) == 0 and kres.stdout and kres.stdout ~= "" then
-        local newest = noctalia.string.trim(kres.stdout):match("^[^\r\n]+")
-        local running = runningKernel and runningKernel:gsub("%-%a+$", "") or ""
-        if newest and newest ~= "" and running ~= "" then
-          if newest:find(running, 1, true) ~= 1 then
-            needed = true
+    -- kernel-default keeps every installed version around, so ask for them all and use
+    -- the newest install time; `rpm -q --last` would order by install time but only give
+    -- us a version string we would have to compare against uname -r textually.
+    noctalia.runAsync({ "rpm", "-q", "--queryformat", "%{INSTALLTIME}\n", "kernel-default" }, function(kres)
+      if not source and kres and tonumber(kres.exitCode) == 0 and kres.stdout then
+        local boot = bootTimestamp()
+        local newestInstall = 0
+        for line in kres.stdout:gmatch("[^\r\n]+") do
+          local ts = tonumber(noctalia.string.trim(line))
+          if ts and ts > newestInstall then
+            newestInstall = ts
           end
+        end
+        -- A minute of slack: the kernel package may legitimately land during this boot.
+        if boot and newestInstall > 0 and newestInstall > boot + 60 then
+          source = "kernel installed after boot"
         end
       end
 
+      local needed = source ~= nil
       if needed ~= state.reboot_required then
         state.reboot_required = needed
         publishState()
+      end
+      if needed then
+        print("[zypper-updater] reboot required (" .. tostring(source) .. ")")
       end
       if onDone then
         onDone()
